@@ -1,0 +1,192 @@
+// Mediversal Visitor Management System — data model
+// Postgres (Vercel Postgres / Neon / Supabase). See README for setup.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DATABASE_URL_UNPOOLED")
+}
+
+enum StaffRole {
+  ADMIN      // full access: settings, staff, all approvals
+  SECURITY   // gate desk: check-in/out, manual override, vendor/MR approvals
+  NURSE      // ICU nurse station: ICU patients and attendant passes
+  EXECUTIVE  // directors / upper management: approve meeting requests addressed to them
+}
+
+enum VisitorCategory {
+  ICU_ATTENDANT
+  VENDOR
+  MEDICAL_REP
+  GUEST
+}
+
+enum PassType {
+  ICU
+  VENDOR
+  MEDICAL_REP
+  MEETING
+}
+
+enum PassStatus {
+  PENDING
+  ACTIVE
+  REJECTED
+  REVOKED
+  EXPIRED
+}
+
+enum PatientStatus {
+  ADMITTED
+  DISCHARGED
+}
+
+enum EntryMethod {
+  FACE
+  QR
+  MANUAL
+}
+
+model Staff {
+  id           String    @id @default(cuid())
+  name         String
+  email        String    @unique
+  passwordHash String
+  role         StaffRole
+  designation  String?   // e.g. "Managing Director", "Medical Superintendent"
+  department   String?
+  phone        String?
+  active       Boolean   @default(true)
+  acceptsMeetingRequests Boolean @default(true) // EXECUTIVE only: listed on the kiosk
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  hostedPasses   Pass[] @relation("PassHost")
+  decidedPasses  Pass[] @relation("PassDecider")
+  manualVisits   Visit[]
+}
+
+model Patient {
+  id                 String        @id @default(cuid())
+  uhid               String        @unique // hospital Unique Health ID
+  name               String
+  unit               String        // ICU, MICU, SICU, CCU, NICU, PICU ...
+  bed                String
+  status             PatientStatus @default(ADMITTED)
+  admittedAt         DateTime      @default(now())
+  dischargedAt       DateTime?
+  maxAttendants      Int           @default(3) // registered attendant passes allowed
+  maxConcurrent      Int           @default(1) // visitors allowed inside at the same time
+  notes              String?
+  createdAt          DateTime      @default(now())
+  updatedAt          DateTime      @updatedAt
+
+  passes Pass[]
+
+  @@index([status, unit])
+}
+
+model Visitor {
+  id             String          @id @default(cuid())
+  name           String
+  phone          String
+  category       VisitorCategory
+  company        String?         // vendors & MRs
+  idType         String?         // Aadhaar, Driving Licence, PAN, Passport, Company ID ...
+  idLast4        String?         // only the last 4 characters are stored
+  photo          String?         // small JPEG data URL for guard verification
+  faceDescriptor Float[]         // 128-d embedding; empty when erased
+  faceConsentAt  DateTime?
+  faceErasedAt   DateTime?
+  blacklisted    Boolean         @default(false)
+  blacklistReason String?
+  createdAt      DateTime        @default(now())
+  updatedAt      DateTime        @updatedAt
+
+  passes Pass[]
+  visits Visit[]
+
+  @@index([phone])
+}
+
+model Pass {
+  id            String     @id @default(cuid())
+  ref           String     @unique // short human reference, e.g. MV-7K3Q9P
+  type          PassType
+  status        PassStatus @default(PENDING)
+  visitorId     String
+  visitor       Visitor    @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+
+  // ICU
+  patientId     String?
+  patient       Patient?   @relation(fields: [patientId], references: [id])
+  relation      String?    // relation to patient
+
+  // Vendor / MR / Meeting
+  purpose       String?
+  hostDepartment String?
+  hostName      String?    // free text "whom to meet" for vendors / MRs
+  hostId        String?    // executive for MEETING passes
+  host          Staff?     @relation("PassHost", fields: [hostId], references: [id])
+  preferredAt   DateTime?  // requested meeting time
+  scheduledAt   DateTime?  // approved meeting time
+
+  validFrom     DateTime?
+  validUntil    DateTime?
+  maxEntries    Int?       // null = unlimited within validity
+  tokenVersion  Int        @default(1) // bump to invalidate printed/old QR codes
+
+  decidedById   String?
+  decidedBy     Staff?     @relation("PassDecider", fields: [decidedById], references: [id])
+  decidedAt     DateTime?
+  decisionNote  String?
+
+  createdAt     DateTime   @default(now())
+  updatedAt     DateTime   @updatedAt
+
+  visits Visit[]
+
+  @@index([status, type])
+  @@index([hostId, status])
+  @@index([patientId, status])
+}
+
+model Visit {
+  id          String      @id @default(cuid())
+  passId      String
+  pass        Pass        @relation(fields: [passId], references: [id], onDelete: Cascade)
+  visitorId   String
+  visitor     Visitor     @relation(fields: [visitorId], references: [id], onDelete: Cascade)
+  checkInAt   DateTime    @default(now())
+  checkOutAt  DateTime?
+  method      EntryMethod
+  gate        String?
+  matchScore  Float?      // face distance (lower is closer)
+  staffId     String?     // set for manual entries / overrides
+  staff       Staff?      @relation(fields: [staffId], references: [id])
+  note        String?
+
+  @@index([checkOutAt])
+  @@index([checkInAt])
+}
+
+model AuditLog {
+  id        String   @id @default(cuid())
+  at        DateTime @default(now())
+  actor     String   // staff email, "kiosk:<gate>", "public" or "system"
+  action    String
+  entity    String?
+  entityId  String?
+  meta      Json?
+
+  @@index([at])
+}
+
+model Setting {
+  key   String @id
+  value Json
+}
